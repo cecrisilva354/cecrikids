@@ -1,0 +1,26 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+/* Formato de celular em pé: o app vive numa coluna estreita e alta (420px),
+   centralizada, com o fundo escuro ao redor — igual aos outros apps do Mauro.
+   v1.2: nenhuma tela rola. O app ocupa exatamente a altura da tela (100dvh)
+   e o conteúdo que não cabe é dividido em telas/passo a passo, nunca rolado. */
+html, body {
+  background: #071a3d;
+  height: 100%;
+  overflow: hidden;
+}
+body {
+  margin: 0;
+}
+#root {
+  max-width: 420px;
+  margin: 0 auto;
+  height: 100dvh;
+  overflow: hidden;
+  background: #f1f5f9;
+  box-shadow: 0 0 50px rgba(0, 0, 0, 0.55);
+  display: flex;
+  flex-direction: column;
+}
