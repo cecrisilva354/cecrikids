@@ -1,7 +1,7 @@
 {
   // Cloudflare: publica a pasta dist (gerada por "npm run build").
   // "name" precisa ser igual ao nome do projeto no Cloudflare.
-  "name": "cecri-kids",
+  "name": "cecrikids",
   "compatibility_date": "2026-12-01",
   "assets": {
     "directory": "./dist",
