@@ -308,7 +308,7 @@ export default function App() {
   const wrap = (title: string, children: React.ReactNode) => (
     <div className="h-dvh flex flex-col overflow-hidden" style={{ background: '#F1F5F9' }}>
       <TopBar title={title} onBack={back} onExit={user ? exit : undefined} showExit={!!user} />
-      <div className="flex-1 min-h-0 overflow-hidden w-full px-4 pb-3 pt-3 space-y-2.5">{children}</div>
+      <div className="flex-1 min-h-0 overflow-y-auto w-full px-4 pb-3 pt-3 space-y-2.5">{children}</div>
       {toast && <div className="fixed bottom-4 left-1/2 -translate-x-1/2 bg-slate-900 text-white text-sm font-bold px-4 py-3 rounded-2xl shadow-lg max-w-[90%] text-center z-50">{toast}</div>}
       <p className="text-center text-[11px] text-slate-400 pb-3 shrink-0">CECRI KIDS • Divinópolis - MG • Educação com excelência e carinho</p>
     </div>
