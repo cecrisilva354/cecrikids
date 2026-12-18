@@ -6,7 +6,7 @@ export interface FalaEntendida {
   humor?: string;
   comeu?: string;
   dormiu?: string;
-  /** Resumo pronto para mostrar aos pais (a frase, sem o nome da criança). */
+  /** Resumo pronto para mostrar ao responsável (a frase, sem o nome da criança). */
   texto: string;
   /** A frase original, como foi falada/digitada. */
   ouvido: string;

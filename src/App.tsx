@@ -4,10 +4,16 @@ import { DB, User, Student, Turma, DayEntry, Aviso, Codigo, Marco, Role, uid, ge
 import { entenderFala } from './fala';
 import { supabase } from './supabase';
 import { loadAll, syncDB } from './cloud';
+import { Biometria, lerBiometria, apagarBiometria, biometriaDisponivel, ativarBiometria, confirmarBiometria } from './biometria';
 
 type Nav = { s: string; p?: string };
 
-const painelDe = (r: Role) => (r === 'diretor' ? 'dir' : r === 'professora' ? 'prof' : 'pai');
+// No iPhone/iPad a biometria é o Face ID (ou Touch ID); nos outros aparelhos, a digital do celular.
+const IPHONE = typeof navigator !== 'undefined' && /iPhone|iPad|iPod/.test(navigator.userAgent);
+const BIO = IPHONE ? 'Face ID' : 'digital';
+const BIO_SUB = IPHONE ? 'Entrar com o rosto (Face ID) neste aparelho' : 'Entrar com o dedo (digital) neste aparelho';
+
+const painelDe = (r: Role) => (r === 'diretor' ? 'dir' : r === 'professora' ? 'prof' : 'resp');
 const REG_VAZIO = { name: '', email: '', password: '', code: '', phone: '', childName: '', childAge: '' };
 // Quando a pessoa chega pelo link do e-mail "Esqueci minha senha", o endereço traz type=recovery.
 const CHEGOU_PELO_LINK_DE_SENHA = typeof window !== 'undefined' && /type=recovery/.test(window.location.hash);
@@ -49,6 +55,11 @@ export default function App() {
   const [ret, setRet] = useState({ studentId: '', por: '' });
   const [marcoForm, setMarcoForm] = useState<Partial<Marco>>({});
 
+  const [bio, setBio] = useState<Biometria | null>(lerBiometria);
+  const [bioOk, setBioOk] = useState(false); // o aparelho tem digital / rosto?
+  const [bloqueado, setBloqueado] = useState(false); // sessão guardada, esperando a biometria
+  useEffect(() => { void biometriaDisponivel().then(setBioOk); }, []);
+
   const writes = useRef(0); // gravações em andamento
   const fila = useRef<Promise<void>>(Promise.resolve());
   const recuperando = useRef(CHEGOU_PELO_LINK_DE_SENHA);
@@ -62,12 +73,23 @@ export default function App() {
 
   const sair = (aviso?: string) => {
     void supabase?.auth.signOut();
+    setBloqueado(false);
     setMeId(null);
     aplicar(emptyDB());
     setStack([{ s: 'home' }]);
     if (aviso) show(aviso);
   };
-  const exit = () => sair();
+  // "Sair": com biometria ligada só bloqueia o app (a próxima entrada é pela digital/rosto);
+  // sem biometria, sai de verdade.
+  const exit = () => {
+    if (bio && meId === bio.userId) {
+      setMeId(null);
+      aplicar(emptyDB());
+      setStack([{ s: 'home' }]);
+      setBloqueado(true);
+      show(`App bloqueado. Entre com ${IPHONE ? 'o Face ID' : 'a digital'}.`);
+    } else sair();
+  };
 
   // Lê do Supabase o que esta pessoa pode ver e abre o painel dela.
   const entrar = async (id: string): Promise<User> => {
@@ -84,7 +106,7 @@ export default function App() {
     return me;
   };
 
-  // Atualiza a tela com o que está no banco (a professora registra, o pai vê).
+  // Atualiza a tela com o que está no banco (a professora registra, o responsável vê).
   const recarregar = async () => {
     if (writes.current > 0 || !supabase) return;
     try {
@@ -101,7 +123,10 @@ export default function App() {
     let vivo = true;
     supabase.auth.getSession().then(async ({ data }) => {
       try {
-        if (vivo && data.session && !recuperando.current) await entrar(data.session.user.id);
+        if (vivo && data.session && !recuperando.current) {
+          if (lerBiometria()?.userId === data.session.user.id) setBloqueado(true);
+          else await entrar(data.session.user.id);
+        }
       } catch { /* fica na tela inicial */ }
       if (vivo) setPronto(true);
     });
@@ -170,6 +195,35 @@ export default function App() {
     } finally { setOcupado(false); }
   };
 
+  const desbloquear = async () => {
+    if (!bio) return;
+    setOcupado(true);
+    try {
+      if (!(await confirmarBiometria(bio))) { show('Biometria não confirmada. Tente de novo.'); return; }
+      const me = await entrar(bio.userId);
+      setBloqueado(false);
+      show(`Bem-vindo(a), ${me.name.split(' ')[0]}!`);
+    } catch (e) {
+      show(e instanceof Error ? erroDoLogin(e.message) : 'Não consegui entrar.');
+    } finally { setOcupado(false); }
+  };
+  const outraConta = () => { setBloqueado(false); void supabase?.auth.signOut(); };
+  const ativarBio = async () => {
+    if (!user) return;
+    try {
+      setBio(await ativarBiometria(user.id, user.name));
+      show(`${IPHONE ? 'Face ID ativado' : 'Digital ativada'}! Da próxima vez, entre só com ${IPHONE ? 'o rosto' : 'o dedo'}.`);
+    } catch { show(`Não consegui ativar ${IPHONE ? 'o Face ID' : 'a digital'} neste aparelho.`); }
+  };
+  const desativarBio = () => {
+    if (!confirm(`Desativar ${IPHONE ? 'o Face ID' : 'a digital'} neste aparelho?`)) return;
+    apagarBiometria(); setBio(null); show('Biometria desativada.');
+  };
+  const desativarBioBloqueado = () => {
+    if (!confirm(`Desativar ${IPHONE ? 'o Face ID' : 'a digital'} e sair deste aparelho?`)) return;
+    apagarBiometria(); setBio(null); outraConta();
+  };
+
   // "Nova professora" / "Novo responsável": gera um código; a pessoa se cadastra sozinha com ele.
   const novoConvite = (role: Role) => {
     if (!user) return;
@@ -207,16 +261,16 @@ export default function App() {
     if (!supabase) return;
     if (!reg.name.trim() || !reg.email.trim() || !reg.password) { show('Preencha nome, e-mail e senha.'); return; }
     if (reg.password.length < 6) { show('A senha precisa ter pelo menos 6 caracteres.'); return; }
-    if (!reg.code.trim()) { show('Digite o código que a diretora te passou.'); return; }
+    if (regRole !== 'diretor' && !reg.code.trim()) { show('Digite o código que a diretora te passou.'); return; }
     setOcupado(true);
     try {
       const { data, error } = await supabase.auth.signUp({
         email: reg.email.trim(),
         password: reg.password,
-        // O papel (diretor, professora, responsável) vem do código, não daqui.
-        options: { data: { name: reg.name.trim(), phone: reg.phone.trim(), code: reg.code.trim(), child_name: reg.childName.trim(), child_age: reg.childAge } },
+        // O papel vem do código (professora/responsável); o único diretor é o primeiro cadastro (want_admin).
+        options: { data: { name: reg.name.trim(), phone: reg.phone.trim(), code: regRole === 'diretor' ? '' : reg.code.trim(), want_admin: regRole === 'diretor', child_name: reg.childName.trim(), child_age: reg.childAge } },
       });
-      if (error) { show(erroDoLogin(error.message)); return; }
+      if (error) { show(regRole === 'diretor' && /Database error/i.test(error.message) ? 'Já existe um diretor cadastrado. Só pode haver 1.' : erroDoLogin(error.message)); return; }
       if (!data.session || !data.user) { show('Cadastro feito! Confirme o e-mail que enviamos e depois toque em Entre.'); go('login'); return; }
       const me = await entrar(data.user.id);
       setReg(REG_VAZIO);
@@ -299,7 +353,7 @@ export default function App() {
     update((d) => { d.entries.push(ne); return d; });
     setEntry({ tipo: 'Lanche', humor: '😊 Feliz', comeu: 'Tudo', dormiu: '—' });
     setFala('');
-    show('Momento registrado! Os pais já podem ver.');
+    show('Momento registrado! Os responsáveis já podem ver.');
     reset('prof');
   };
 
@@ -339,8 +393,14 @@ export default function App() {
           </div>
         </div>
         <div className="bg-white rounded-t-[2rem] px-6 pt-6 pb-8 space-y-3 shadow-2xl">
-          <Btn onClick={() => go('login')}>👉 Entre</Btn>
-          <Btn onClick={() => go('reg-role')} color="vermelho">✏️ Cadastre</Btn>
+          {bloqueado && bio ? <>
+            <Btn onClick={desbloquear} disabled={ocupado}>{ocupado ? 'Confirmando...' : `🔐 Entrar com ${BIO}`}</Btn>
+            <Btn onClick={outraConta} color="cinza">Entrar com outra conta</Btn>
+            <button onClick={desativarBioBloqueado} className="w-full text-xs font-bold text-slate-500 underline">Desativar {BIO} neste aparelho</button>
+          </> : <>
+            <Btn onClick={() => go('login')}>👉 Entre</Btn>
+            <Btn onClick={() => go('reg-role')} color="vermelho">✏️ Cadastre</Btn>
+          </>}
               <p className="text-center text-xs text-slate-400">CECRI KIDS • Divinópolis - MG</p>
         </div>
         {toast && <div className="fixed bottom-4 left-1/2 -translate-x-1/2 bg-slate-900 text-white text-sm font-bold px-4 py-3 rounded-2xl shadow-lg max-w-[90%] text-center z-50">{toast}</div>}
@@ -380,9 +440,9 @@ export default function App() {
   if (cur.s === 'reg-role') {
     return wrap('Cadastre', <>
       <p className="text-center font-bold text-slate-600">Quem você é na escola?</p>
-      <MenuItem icon="👩‍💼" title="Diretor" sub="Precisa de um código de diretor" onClick={() => { setRegRole('diretor'); setRegStep(1); go('reg-form'); }} color={VERMELHO} />
+      <MenuItem icon="👩‍💼" title="Diretor" sub="Primeiro acesso da escola — só pode haver 1" onClick={() => { setRegRole('diretor'); setRegStep(1); go('reg-form'); }} color={VERMELHO} />
       <MenuItem icon="👩‍🏫" title="Professor" sub="Precisa do código CECRI-PROF da diretora" onClick={() => { setRegRole('professora'); setRegStep(1); go('reg-form'); }} />
-      <MenuItem icon="👨‍👩‍👧" title="Responsável (pai / mãe)" sub="Precisa do código CECRI-RESP da diretora" onClick={() => { setRegRole('responsavel'); setRegStep(1); go('reg-form'); }} />
+      <MenuItem icon="👨‍👩‍👧" title="Responsável" sub="Precisa do código CECRI-RESP da diretora" onClick={() => { setRegRole('responsavel'); setRegStep(1); go('reg-form'); }} />
       <Btn onClick={back} color="cinza">← Voltar</Btn>
     </>);
   }
@@ -403,14 +463,14 @@ export default function App() {
     }
     return wrap(`Cadastrar — ${ROLE_LABEL[regRole]} (2 de 2)`, <>
       <Card><div className="space-y-3">
-        <Field label="Código da diretora" value={reg.code} onChange={(v) => setReg({ ...reg, code: v })} placeholder="CECRI-XXXX-XXXXXXXX" />
+        {regRole !== 'diretor' && <Field label="Código da diretora" value={reg.code} onChange={(v) => setReg({ ...reg, code: v })} placeholder="CECRI-XXXX-XXXXXXXX" />}
         {regRole === 'responsavel' && <>
           <Field label="Nome do seu filho(a)" value={reg.childName} onChange={(v) => setReg({ ...reg, childName: v })} placeholder="Nome da criança" />
           <Field label="Idade do seu filho(a)" value={reg.childAge} onChange={(v) => setReg({ ...reg, childAge: v })} type="number" placeholder="Ex.: 3" />
         </>}
         <Btn onClick={register} color="verde" disabled={ocupado}>{ocupado ? 'Cadastrando...' : '✅ Concluir cadastro'}</Btn>
       </div></Card>
-      <p className="text-center text-sm text-slate-500">O código vale uma vez só. O seu perfil (diretor, professor ou responsável) vem do código.</p>
+      <p className="text-center text-sm text-slate-500">{regRole === 'diretor' ? 'Só pode existir 1 diretor na escola. Este cadastro não precisa de código.' : 'O código vale uma vez só. O seu perfil (professor ou responsável) vem do código.'}</p>
       <Btn onClick={() => setRegStep(1)} color="cinza">← Voltar</Btn>
     </>);
   }
@@ -431,7 +491,7 @@ export default function App() {
       <MenuItem icon="👩‍🏫" title="Professoras" sub="Ver, editar, excluir e criar professora" onClick={() => go('dir-profs')} />
       <MenuItem icon="👨‍👩‍👧" title="Responsáveis" sub="Ver, editar, excluir e criar responsável" onClick={() => go('dir-resps')} />
       <MenuItem icon="🏫" title="Turmas" sub="Berçário ao Jardim II — editar e criar" onClick={() => go('dir-turmas')} />
-      <MenuItem icon="🔑" title="Gerar código" sub="Código para professor, responsável e diretor" onClick={() => go('dir-codigos')} color={VERMELHO} />
+      <MenuItem icon="🔑" title="Gerar código" sub="Código para professor e responsável" onClick={() => go('dir-codigos')} color={VERMELHO} />
       <MenuItem icon="📢" title="Avisos" sub="Aviso para todos, uma turma ou um aluno" onClick={() => go('dir-avisos')} />
       <MenuItem icon="➕" title="Mais opções" sub="Histórico e apagar dados de exemplo" onClick={() => go('dir-mais')} />
       <Btn onClick={back} color="cinza">← Voltar</Btn>
@@ -444,6 +504,9 @@ export default function App() {
       <MenuItem icon="🕘" title="Histórico" sub="Tudo que foi registrado no dia" onClick={() => go('historico')} />
       <MenuItem icon="🌱" title="Registrar marco (BNCC)" sub="O que a criança aprendeu" onClick={() => { setMarcoForm({}); go('marco-form'); }} />
       <MenuItem icon="🔒" title="Retirada segura" sub="Registrar quem buscou a criança" onClick={() => go('retirada')} />
+      {bioOk && (bio?.userId === user.id
+        ? <MenuItem icon="🔐" title={`${IPHONE ? 'Face ID' : 'Digital'} ativado ✓`} sub="Toque para desativar neste aparelho" onClick={desativarBio} />
+        : <MenuItem icon="🔐" title={`Ativar ${BIO}`} sub={BIO_SUB} onClick={ativarBio} />)}
       <Btn onClick={back} color="cinza">← Voltar</Btn>
     </>);
   }
@@ -533,9 +596,9 @@ export default function App() {
     return wrap('Gerar código', <>
       <Card>
         <p className="font-black text-sm mb-2" style={{ color: AZUL }}>O diretor gera o código e passa para a pessoa cadastrar.</p>
-        <div className="grid grid-cols-3 gap-2">
-          {(['professora', 'responsavel', 'diretor'] as Role[]).map((r) => (
-            <Btn key={r} onClick={() => { const c = gerarCodigo(r); update((d) => { d.codigos.push({ code: c, role: r, criadoPor: user.name, usado: false }); return d; }); show(`Código gerado: ${c}`); }} color={r === 'diretor' ? 'vermelho' : 'azul'}>{ROLE_LABEL[r]}</Btn>
+        <div className="grid grid-cols-2 gap-2">
+          {(['professora', 'responsavel'] as Role[]).map((r) => (
+            <Btn key={r} onClick={() => { const c = gerarCodigo(r); update((d) => { d.codigos.push({ code: c, role: r, criadoPor: user.name, usado: false }); return d; }); show(`Código gerado: ${c}`); }} color="azul">{ROLE_LABEL[r]}</Btn>
           ))}
         </div>
       </Card>
@@ -684,6 +747,9 @@ export default function App() {
       <MenuItem icon="📢" title="Avisos da escola" sub="Ver os avisos da diretora" onClick={() => go('avisos-ver')} />
       <MenuItem icon="🌱" title="Registrar marco (BNCC)" sub="O que a criança aprendeu" onClick={() => { setMarcoForm({}); go('marco-form'); }} />
       <MenuItem icon="🕘" title="Histórico" sub="Tudo que foi registrado" onClick={() => go('historico')} />
+      {bioOk && (bio?.userId === user.id
+        ? <MenuItem icon="🔐" title={`${IPHONE ? 'Face ID' : 'Digital'} ativado ✓`} sub="Toque para desativar neste aparelho" onClick={desativarBio} />
+        : <MenuItem icon="🔐" title={`Ativar ${BIO}`} sub={BIO_SUB} onClick={ativarBio} />)}
       <Btn onClick={back} color="cinza">← Voltar</Btn>
     </>);
   }
@@ -759,14 +825,14 @@ export default function App() {
           <div><span className="text-xs font-bold" style={{ color: AZUL }}>Dormiu</span>
             <select value={entry.dormiu || '—'} onChange={(e) => setEntry({ ...entry, dormiu: e.target.value })} className="mt-1 w-full px-2 py-2 rounded-xl border-2 border-slate-200 bg-white text-sm">{['—', '15 min', '30 min', '45 min', '1h', '1h30', '2h'].map((h) => <option key={h}>{h}</option>)}</select></div>
         </div>
-        <div><span className="text-sm font-bold" style={{ color: AZUL }}>Resumo para os pais</span>
+        <div><span className="text-sm font-bold" style={{ color: AZUL }}>Resumo para o responsável</span>
           <textarea value={entry.texto || ''} onChange={(e) => setEntry({ ...entry, texto: e.target.value })} rows={2} className="mt-1 w-full px-4 py-3 rounded-2xl border-2 border-slate-200 bg-white" /></div>
         <div>
           <label className="block w-full text-center py-2.5 rounded-2xl border-2 border-dashed border-slate-300 font-bold text-slate-500 cursor-pointer">📷 Tirar foto (opcional)
             <input type="file" accept="image/*" capture="environment" className="hidden" onChange={(e) => onPhoto(e.target.files?.[0])} />
           </label>
           {entry.foto && <img src={entry.foto} alt="Foto do momento" className="mt-2 rounded-2xl w-full max-h-32 object-cover" />}</div>
-        <Btn onClick={saveEntry} color="verde">✅ SALVAR e avisar os pais</Btn>
+        <Btn onClick={saveEntry} color="verde">✅ SALVAR e avisar o responsável</Btn>
       </div></Card>
       <Btn onClick={back} color="cinza">← Voltar para corrigir a fala</Btn>
     </>);
@@ -808,7 +874,7 @@ export default function App() {
   }
 
   // ---------- PAINEL DO RESPONSÁVEL ----------
-  if (cur.s === 'pai' && user) {
+  if (cur.s === 'resp' && user) {
     const c = myChild;
     return wrap('Meu filho', <>
       {c ? <>
@@ -816,17 +882,20 @@ export default function App() {
           <span className="text-5xl">{c.avatar}</span>
           <div><p className="font-black text-xl" style={{ color: AZUL }}>{c.name}</p><p className="text-sm text-slate-500">{c.age} anos • {turmaName(c.turmaId)}{c.alergias ? ` • ⚠️ ${c.alergias}` : ''}</p><p className="text-xs text-green-700 font-bold">🔒 Só você vê o seu filho</p></div>
         </div></Card>
-        <MenuItem icon="📸" title="O dia ao vivo" sub={`${entriesOf(c.id).length} momentos hoje — foto, voz e humor`} onClick={() => go('pai-dia')} color={VERMELHO} />
-        <MenuItem icon="🌱" title="Desenvolvimento (BNCC)" sub="Marcos do seu filho por idade" onClick={() => go('pai-dev')} />
-        <MenuItem icon="🔒" title="Retirada segura" sub="Quem pode buscar e quem já buscou" onClick={() => go('pai-retirada')} />
+        <MenuItem icon="📸" title="O dia ao vivo" sub={`${entriesOf(c.id).length} momentos hoje — foto, voz e humor`} onClick={() => go('resp-dia')} color={VERMELHO} />
+        <MenuItem icon="🌱" title="Desenvolvimento (BNCC)" sub="Marcos do seu filho por idade" onClick={() => go('resp-dev')} />
+        <MenuItem icon="🔒" title="Retirada segura" sub="Quem pode buscar e quem já buscou" onClick={() => go('resp-retirada')} />
         <MenuItem icon="📢" title="Avisos da escola" sub="Festas, feriados e recados" onClick={() => go('avisos-ver')} />
         <MenuItem icon="🕘" title="Histórico" sub="Os dias anteriores do seu filho" onClick={() => go('historico')} />
+        {bioOk && (bio?.userId === user.id
+          ? <MenuItem icon="🔐" title={`${IPHONE ? 'Face ID' : 'Digital'} ativado ✓`} sub="Toque para desativar neste aparelho" onClick={desativarBio} />
+          : <MenuItem icon="🔐" title={`Ativar ${BIO}`} sub={BIO_SUB} onClick={ativarBio} />)}
         <Btn onClick={back} color="cinza">← Voltar</Btn>
       </> : <Card><p className="font-bold text-center">Seu filho ainda não foi ligado ao seu cadastro. Fale com a diretora.</p></Card>}
     </>);
   }
 
-  if (cur.s === 'pai-dia' && user) {
+  if (cur.s === 'resp-dia' && user) {
     const c = myChild;
     const list = c ? entriesOf(c.id) : [];
     const pg = paginar(list, 3);
@@ -845,12 +914,11 @@ export default function App() {
     </>);
   }
 
-  if (cur.s === 'pai-dev' && user) {
+  if (cur.s === 'resp-dev' && user) {
     const c = myChild;
     const list = c ? db.marcos.filter((m) => m.studentId === c.id) : [];
     const pg = paginar(list, 3);
     return wrap('Desenvolvimento — BNCC', <>
-      {user.role === 'diretor' || user.role === 'professora' ? null : null}
       <p className="text-center text-sm text-slate-500">O que {c?.name.split(' ')[0]} já aprendeu — seguindo a BNCC.</p>
       {pg.items.map((m) => (
         <Card key={m.id}><p className="font-black" style={{ color: AZUL }}>{m.titulo}</p><p className="text-xs font-bold text-slate-500">{m.campo} • {m.data}</p><p className="text-sm text-slate-600 mt-1">{m.texto}</p></Card>
@@ -884,7 +952,7 @@ export default function App() {
     </>);
   }
 
-  if (cur.s === 'pai-retirada' && user) {
+  if (cur.s === 'resp-retirada' && user) {
     const c = myChild;
     const list = c ? db.retiradas.filter((r) => r.studentId === c.id) : [];
     const pg = paginar(list, 3);

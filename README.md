@@ -16,19 +16,19 @@ React 18 + Vite + Tailwind + TypeScript. Dados, login e regras de acesso no **Su
      `VITE_SUPABASE_URL` e `VITE_SUPABASE_ANON_KEY` (a chave *anon/publishable*; **nunca** a `service_role`).
 4. **Supabase → Authentication → URL Configuration:** coloque o endereço do site em *Site URL* e em *Redirect URLs*
    (sem isso o “Esqueci minha senha” não volta para o app).
-5. Abra o site → **Ainda não tenho cadastro → Diretor** e use o código inicial do `schema.sql`
-   (vale uma vez; troque-o antes de ir para produção).
+5. Abra o site → **Cadastre → Diretor** e cadastre-se (não precisa de código). Só pode existir **1 diretor**:
+   o primeiro cadastro vira o diretor e o banco recusa qualquer outro. Faça isso logo depois de rodar o `schema.sql`.
 
 ## Como funciona o acesso
 
-- Ninguém se cadastra sem **código de convite** (a diretora gera em *Gerar código*; cada código vale uma vez).
-- O perfil (diretor, professora, responsável) vem do código — nunca do app.
+- Professores e responsáveis só se cadastram com **código de convite** (o diretor gera em *Gerar código*; cada código vale uma vez). O diretor é único e não usa código.
+- O perfil (professora ou responsável) vem do código — nunca do app.
 - Regras no banco (RLS): a diretora vê tudo; a professora só a própria turma; o responsável só o próprio filho.
 
 ## Rodar no computador
 
 ```
 npm install
-cp .env.example .env   # preencha as duas variáveis
+# crie um arquivo .env com VITE_SUPABASE_URL e VITE_SUPABASE_ANON_KEY
 npm run dev
 ```

@@ -3,14 +3,15 @@
 -- Cole este arquivo inteiro no SQL Editor do Supabase e clique em Run.
 -- ATENÇÃO: este arquivo começa apagando as tabelas de teste (veja LIMPEZA).
 --
--- Código inicial do primeiro diretor: 123456  (só para testar)
--- Quem se cadastrar primeiro com esse código vira diretor, e o código
--- deixa de valer (cada código só funciona uma vez).
+-- DIRETOR: só pode existir 1. Não há código para ele: a PRIMEIRA pessoa que
+-- se cadastrar como Diretor (tela Cadastre → Diretor) vira o diretor, e o banco
+-- recusa qualquer outro. Cadastre-se logo depois de rodar este arquivo.
+-- Professores e responsáveis entram só com código gerado pelo diretor.
 -- =====================================================================
 
 -- ---------- LIMPEZA (começa do zero) ----------
--- ATENÇÃO: apaga as tabelas do app e as contas de teste. Use só enquanto
--- estiver testando. Depois que a escola estiver usando de verdade, REMOVA
+-- ATENÇÃO: apaga as tabelas do app, TODOS os dados e TODAS as contas. Serve para
+-- recomeçar do zero. Depois que a escola estiver usando de verdade, REMOVA
 -- este bloco (até a linha "FIM DA LIMPEZA") antes de rodar de novo.
 
 drop trigger if exists on_auth_user_created on auth.users;
@@ -97,7 +98,7 @@ create table if not exists public.avisos (
 
 create table if not exists public.codigos (
   code       text primary key,
-  role       text not null check (role in ('diretor', 'professora', 'responsavel')),
+  role       text not null check (role in ('professora', 'responsavel')),
   criado_por text not null default '',
   usado      boolean not null default false,
   usado_por  text,
@@ -122,6 +123,9 @@ create table if not exists public.marcos (
   texto      text not null default '',
   created_at timestamptz not null default now()
 );
+
+-- só 1 diretor em toda a escola
+create unique index if not exists um_unico_diretor on public.profiles ((true)) where role = 'diretor';
 
 create index if not exists entries_student_idx   on public.entries (student_id, data);
 create index if not exists retiradas_student_idx on public.retiradas (student_id, data);
@@ -172,6 +176,16 @@ begin
 
   if nm = '' then
     raise exception 'NOME_OBRIGATORIO';
+  end if;
+
+  -- Cadastro do diretor: sem código, e só se ainda não existir um.
+  if coalesce(meta->>'want_admin', '') = 'true' then
+    if exists (select 1 from public.profiles where role = 'diretor') then
+      raise exception 'DIRETOR_JA_EXISTE';
+    end if;
+    insert into public.profiles (id, name, email, phone, role)
+    values (new.id, nm, coalesce(new.email, ''), tel, 'diretor');
+    return new;
   end if;
 
   update public.codigos
@@ -341,8 +355,3 @@ grant execute on function public.excluir_usuario(uuid) to authenticated;
 -- botão Excluir), e só estes campos podem ser alterados — nunca o papel (role).
 revoke insert, delete, update on public.profiles from authenticated;
 grant update (name, phone, turma_id, child_id) on public.profiles to authenticated;
-
--- ---------- CÓDIGO INICIAL DO DIRETOR (troque depois dos testes) ----------
-insert into public.codigos (code, role, criado_por)
-values ('123456', 'diretor', 'sistema')
-on conflict (code) do nothing;
