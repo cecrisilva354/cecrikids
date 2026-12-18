@@ -1,21 +1,42 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { AZUL, VERMELHO, Logo, TopBar, Btn, Card, Field, MenuItem } from './components/ui';
-import { DB, User, Student, Turma, DayEntry, Aviso, Codigo, Retirada, Marco, Role, KEY, HOJE, uid, gerarCodigo, emptyDB, seedDB, loadDB, saveDB, ROLE_LABEL, TIPOS_DIA, HUMORES } from './data';
+import { DB, User, Student, Turma, DayEntry, Aviso, Codigo, Marco, Role, uid, gerarCodigo, emptyDB, hoje, agora, ROLE_LABEL, TIPOS_DIA, HUMORES } from './data';
 import { entenderFala } from './fala';
+import { supabase } from './supabase';
+import { loadAll, syncDB } from './cloud';
 
 type Nav = { s: string; p?: string };
 
+const painelDe = (r: Role) => (r === 'diretor' ? 'dir' : r === 'professora' ? 'prof' : 'pai');
+const REG_VAZIO = { name: '', email: '', password: '', code: '', phone: '', childName: '', childAge: '' };
+// Quando a pessoa chega pelo link do e-mail "Esqueci minha senha", o endereço traz type=recovery.
+const CHEGOU_PELO_LINK_DE_SENHA = typeof window !== 'undefined' && /type=recovery/.test(window.location.hash);
+
+function erroDoLogin(msg: string): string {
+  if (/Database error/i.test(msg)) return 'Código inválido ou já usado. Peça um código novo à diretora.';
+  if (/already registered|already been registered/i.test(msg)) return 'Esse e-mail já está cadastrado. Toque em Entre.';
+  if (/at least 6/i.test(msg)) return 'A senha precisa ter pelo menos 6 caracteres.';
+  if (/invalid.*email|unable to validate email/i.test(msg)) return 'Esse e-mail não parece certo.';
+  if (/rate limit|too many/i.test(msg)) return 'Muitas tentativas. Espere um pouco e tente de novo.';
+  if (/fetch|network/i.test(msg)) return 'Sem internet. Tente de novo.';
+  return msg;
+}
+
 export default function App() {
-  const [db, setDb] = useState<DB>(() => loadDB());
-  const [user, setUser] = useState<User | null>(null);
-  const [stack, setStack] = useState<Nav[]>([{ s: 'home' }]);
+  const HOJE = hoje();
+  const [db, setDb] = useState<DB>(emptyDB);
+  const dbRef = useRef<DB>(db);
+  const [meId, setMeId] = useState<string | null>(null);
+  const user: User | null = meId ? db.users.find((x) => x.id === meId) || null : null;
+  const [pronto, setPronto] = useState(false);
+  const [ocupado, setOcupado] = useState(false);
+  const [stack, setStack] = useState<Nav[]>([{ s: CHEGOU_PELO_LINK_DE_SENHA ? 'recover' : 'home' }]);
   const [toast, setToast] = useState('');
   const [loginEmail, setLoginEmail] = useState('');
   const [loginPass, setLoginPass] = useState('');
-  const [loginRole, setLoginRole] = useState<Role>('responsavel');
-  const [bioMsg, setBioMsg] = useState('');
+  const [novaSenha, setNovaSenha] = useState('');
   const [regRole, setRegRole] = useState<Role>('responsavel');
-  const [reg, setReg] = useState({ name: '', email: '', password: '', code: '', phone: '', childName: '', childAge: '' });
+  const [reg, setReg] = useState(REG_VAZIO);
   const [alunoForm, setAlunoForm] = useState<Partial<Student>>({});
   const [userForm, setUserForm] = useState<Partial<User>>({});
   const [turmaForm, setTurmaForm] = useState<Partial<Turma>>({});
@@ -28,13 +49,96 @@ export default function App() {
   const [ret, setRet] = useState({ studentId: '', por: '' });
   const [marcoForm, setMarcoForm] = useState<Partial<Marco>>({});
 
+  const writes = useRef(0); // gravações em andamento
+  const fila = useRef<Promise<void>>(Promise.resolve());
+  const recuperando = useRef(CHEGOU_PELO_LINK_DE_SENHA);
+
   const cur = stack[stack.length - 1];
   const go = (s: string, p?: string) => { setPage(0); setStack((st) => [...st, { s, p }]); };
   const back = () => { setPage(0); setStack((st) => (st.length > 1 ? st.slice(0, -1) : st[0]?.s === 'home' ? st : [{ s: 'home' }])); };
   const reset = (s: string) => { setPage(0); setStack([{ s }]); };
-  const exit = () => { setUser(null); setStack([{ s: 'home' }]); };
-  const update = (fn: (d: DB) => DB) => { setDb((prev) => { const n = fn(structuredClone(prev)); saveDB(n); return n; }); };
   const show = (t: string) => { setToast(t); setTimeout(() => setToast(''), 3500); };
+  const aplicar = (d: DB) => { dbRef.current = d; setDb(d); };
+
+  const sair = (aviso?: string) => {
+    void supabase?.auth.signOut();
+    setMeId(null);
+    aplicar(emptyDB());
+    setStack([{ s: 'home' }]);
+    if (aviso) show(aviso);
+  };
+  const exit = () => sair();
+
+  // Lê do Supabase o que esta pessoa pode ver e abre o painel dela.
+  const entrar = async (id: string): Promise<User> => {
+    const d = await loadAll();
+    const me = d.users.find((x) => x.id === id);
+    if (!me) {
+      await supabase?.auth.signOut();
+      throw new Error('Não achei o seu cadastro. Fale com a diretora.');
+    }
+    aplicar(d);
+    setMeId(id);
+    setPage(0);
+    setStack([{ s: 'home' }, { s: painelDe(me.role) }]);
+    return me;
+  };
+
+  // Atualiza a tela com o que está no banco (a professora registra, o pai vê).
+  const recarregar = async () => {
+    if (writes.current > 0 || !supabase) return;
+    try {
+      const d = await loadAll();
+      if (writes.current > 0) return;
+      if (meId && !d.users.some((x) => x.id === meId)) { sair('Sua sessão acabou. Entre de novo.'); return; }
+      aplicar(d);
+    } catch { /* sem internet agora: tenta de novo na próxima */ }
+  };
+
+  // Ao abrir o app: já está logado? Veio pelo link de nova senha?
+  useEffect(() => {
+    if (!supabase) { setPronto(true); return; }
+    let vivo = true;
+    supabase.auth.getSession().then(async ({ data }) => {
+      try {
+        if (vivo && data.session && !recuperando.current) await entrar(data.session.user.id);
+      } catch { /* fica na tela inicial */ }
+      if (vivo) setPronto(true);
+    });
+    const { data: sub } = supabase.auth.onAuthStateChange((ev) => {
+      if (ev === 'PASSWORD_RECOVERY') { recuperando.current = true; setStack([{ s: 'recover' }]); setPronto(true); }
+    });
+    return () => { vivo = false; sub.subscription.unsubscribe(); };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // A cada 30 segundos (e ao voltar para o app) busca o que há de novo.
+  useEffect(() => {
+    if (!meId) return;
+    const tick = () => { if (!document.hidden) void recarregar(); };
+    const t = setInterval(tick, 30000);
+    document.addEventListener('visibilitychange', tick);
+    return () => { clearInterval(t); document.removeEventListener('visibilitychange', tick); };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [meId]);
+
+  // Mexe nos dados na tela na hora e grava no Supabase só o que mudou.
+  const update = (fn: (d: DB) => DB) => {
+    const prev = dbRef.current;
+    const next = fn(structuredClone(prev));
+    aplicar(next);
+    writes.current += 1;
+    fila.current = fila.current.then(async () => {
+      try {
+        const erro = await syncDB(prev, next);
+        if (erro) show(`Não consegui salvar: ${erro}`);
+      } catch (e) {
+        show(`Não consegui salvar: ${e instanceof Error ? e.message : 'erro desconhecido'}`);
+      }
+      writes.current -= 1;
+      await recarregar(); // mostra o que o banco realmente guardou
+    });
+  };
 
   // v1.2 — sem rolagem: listas longas viram páginas (Anterior / Próxima),
   // nunca barra de rolagem.
@@ -51,54 +155,80 @@ export default function App() {
     </div>
   ) : null;
 
-  const seed = () => { const d = seedDB(); saveDB(d); setDb(d); show('Exemplo preenchido! Use os logins de exemplo abaixo.'); };
-  const limpar = () => { const d = emptyDB(); saveDB(d); setDb(d); setUser(null); reset('home'); };
-
-  const doLogin = (u: User) => { setUser(u); go(u.role === 'diretor' ? 'dir' : u.role === 'professora' ? 'prof' : 'pai'); show(`Bem-vindo(a), ${u.name.split(' ')[0]}!`); };
-
-  const login = () => {
-    const u = db.users.find((x) => x.email.trim().toLowerCase() === loginEmail.trim().toLowerCase() && x.password === loginPass);
-    if (!u) { show('E-mail ou senha errados. Toque em "Preencher exemplo" e use um login de exemplo.'); return; }
-    doLogin(u);
+  const login = async () => {
+    if (!supabase) return;
+    if (!loginEmail.trim() || !loginPass) { show('Digite o e-mail e a senha.'); return; }
+    setOcupado(true);
+    try {
+      const { data, error } = await supabase.auth.signInWithPassword({ email: loginEmail.trim(), password: loginPass });
+      if (error) { show('E-mail ou senha errados.'); return; }
+      const me = await entrar(data.user.id);
+      setLoginPass('');
+      show(`Bem-vindo(a), ${me.name.split(' ')[0]}!`);
+    } catch (e) {
+      show(e instanceof Error ? erroDoLogin(e.message) : 'Não consegui entrar.');
+    } finally { setOcupado(false); }
   };
 
-  const entrarBio = (tipo: 'Biometria' | 'Rosto') => {
-    setBioMsg(`${tipo}: lendo...`);
-    setTimeout(() => {
-      setBioMsg('');
-      const pool = db.users.filter((x) => x.role === loginRole);
-      const u = pool[0] || db.users[0];
-      if (!u) { show('Ainda não há cadastro. Toque em "Preencher exemplo".'); return; }
-      show(`${tipo} reconhecido — entrando como ${u.name}.`);
-      doLogin(u);
-    }, 1400);
+  // "Nova professora" / "Novo responsável": gera um código; a pessoa se cadastra sozinha com ele.
+  const novoConvite = (role: Role) => {
+    if (!user) return;
+    const c = gerarCodigo(role);
+    update((d) => { d.codigos.unshift({ code: c, role, criadoPor: user.name, usado: false }); return d; });
+    show(`Código gerado: ${c}. Passe para a pessoa se cadastrar.`);
+    go('dir-codigos');
   };
 
-  const register = () => {
-    if (!reg.name || !reg.email || !reg.password) { show('Preencha nome, e-mail e senha.'); return; }
-    if (db.users.some((x) => x.email.toLowerCase() === reg.email.toLowerCase())) { show('Esse e-mail já está cadastrado. Toque em Entre.'); return; }
-    const isFirstDirector = regRole === 'diretor' && !db.users.some((x) => x.role === 'diretor');
-    if (!isFirstDirector) {
-      const c = db.codigos.find((x) => x.code.trim().toUpperCase() === reg.code.trim().toUpperCase() && x.role === regRole && !x.usado);
-      if (!c) { show('Código inválido ou já usado. Peça o código ao diretor.'); return; }
-      update((d) => { const cc = d.codigos.find((x) => x.code === c.code); if (cc) { cc.usado = true; cc.usadoPor = reg.name; } return d; });
-    }
-    const id = uid();
-    const nu: User = { id, name: reg.name, email: reg.email, password: reg.password, role: regRole, phone: reg.phone };
-    let newStudent: Student | null = null;
-    if (regRole === 'responsavel' && reg.childName) {
-      newStudent = { id: uid(), name: reg.childName, age: Number(reg.childAge) || 3, turmaId: db.turmas[0]?.id || 't3', responsavelId: id, avatar: '🧒', cor: '#0B3D91', alergias: '', autorizados: [{ nome: reg.name, relacao: 'Responsável', codigo: 'RET-' + Math.floor(1000 + Math.random() * 9000) }] };
-      nu.childId = newStudent.id;
-    }
-    update((d) => { d.users.push(nu); if (newStudent) d.students.push(newStudent); return d; });
-    setReg({ name: '', email: '', password: '', code: '', phone: '', childName: '', childAge: '' });
-    show(isFirstDirector ? 'Diretor cadastrado! Você é o administrador da escola.' : 'Cadastro feito! Agora toque em Entre.');
-    go('login');
+  const esqueciSenha = async () => {
+    if (!supabase) return;
+    if (!loginEmail.trim()) { show('Digite o seu e-mail primeiro.'); return; }
+    const { error } = await supabase.auth.resetPasswordForEmail(loginEmail.trim(), { redirectTo: window.location.origin });
+    show(error ? erroDoLogin(error.message) : 'Enviamos um e-mail para você criar uma nova senha.');
+  };
+
+  const salvarNovaSenha = async () => {
+    if (!supabase) return;
+    if (novaSenha.length < 6) { show('A senha precisa ter pelo menos 6 caracteres.'); return; }
+    setOcupado(true);
+    try {
+      const { data, error } = await supabase.auth.updateUser({ password: novaSenha });
+      if (error) { show(erroDoLogin(error.message)); return; }
+      recuperando.current = false;
+      setNovaSenha('');
+      window.history.replaceState(null, '', window.location.pathname);
+      await entrar(data.user.id);
+      show('Senha trocada!');
+    } catch (e) {
+      show(e instanceof Error ? erroDoLogin(e.message) : 'Não consegui trocar a senha.');
+    } finally { setOcupado(false); }
+  };
+
+  const register = async () => {
+    if (!supabase) return;
+    if (!reg.name.trim() || !reg.email.trim() || !reg.password) { show('Preencha nome, e-mail e senha.'); return; }
+    if (reg.password.length < 6) { show('A senha precisa ter pelo menos 6 caracteres.'); return; }
+    if (!reg.code.trim()) { show('Digite o código que a diretora te passou.'); return; }
+    setOcupado(true);
+    try {
+      const { data, error } = await supabase.auth.signUp({
+        email: reg.email.trim(),
+        password: reg.password,
+        // O papel (diretor, professora, responsável) vem do código, não daqui.
+        options: { data: { name: reg.name.trim(), phone: reg.phone.trim(), code: reg.code.trim(), child_name: reg.childName.trim(), child_age: reg.childAge } },
+      });
+      if (error) { show(erroDoLogin(error.message)); return; }
+      if (!data.session || !data.user) { show('Cadastro feito! Confirme o e-mail que enviamos e depois toque em Entre.'); go('login'); return; }
+      const me = await entrar(data.user.id);
+      setReg(REG_VAZIO);
+      show(`Cadastro feito! Bem-vindo(a), ${me.name.split(' ')[0]}!`);
+    } catch (e) {
+      show(e instanceof Error ? erroDoLogin(e.message) : 'Não consegui cadastrar.');
+    } finally { setOcupado(false); }
   };
 
   const turmaName = (id?: string) => db.turmas.find((t) => t.id === id)?.name || '—';
   const studentById = (id?: string) => db.students.find((s) => s.id === id);
-  const myChild = user?.role === 'responsavel' ? studentById(user.childId) : undefined;
+  const myChild = user?.role === 'responsavel' ? studentById(user.childId) || db.students.find((s) => s.responsavelId === user.id) : undefined;
   const myTurmaStudents = user?.role === 'professora' ? db.students.filter((s) => s.turmaId === user.turmaId) : [];
   const entriesOf = (sid: string) => db.entries.filter((e) => e.studentId === sid && e.data === HOJE);
 
@@ -145,16 +275,26 @@ export default function App() {
 
   const onPhoto = (f: File | undefined) => {
     if (!f) return;
-    const r = new FileReader();
-    r.onload = () => setEntry((e) => ({ ...e, foto: String(r.result) }));
-    r.readAsDataURL(f);
+    // reduz para no máximo 800 px antes de guardar (fica leve no banco)
+    const url = URL.createObjectURL(f);
+    const img = new Image();
+    img.onload = () => {
+      const k = Math.min(1, 800 / Math.max(img.width, img.height));
+      const c = document.createElement('canvas');
+      c.width = Math.max(1, Math.round(img.width * k));
+      c.height = Math.max(1, Math.round(img.height * k));
+      c.getContext('2d')?.drawImage(img, 0, 0, c.width, c.height);
+      setEntry((e) => ({ ...e, foto: c.toDataURL('image/jpeg', 0.7) }));
+      URL.revokeObjectURL(url);
+    };
+    img.onerror = () => { URL.revokeObjectURL(url); show('Não consegui abrir essa foto.'); };
+    img.src = url;
   };
 
   const saveEntry = () => {
     if (!entry.studentId) { show('Escolha o aluno.'); return; }
     if (!entry.texto) { show('Fale ou digite o resumo do momento.'); return; }
-    const now = new Date();
-    const hora = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
+    const hora = agora();
     const ne: DayEntry = { id: uid(), studentId: entry.studentId, data: HOJE, hora, tipo: entry.tipo || 'Brincadeira', texto: entry.texto, foto: entry.foto || '', humor: entry.humor || '😊 Feliz', comeu: entry.comeu || '—', dormiu: entry.dormiu || '—' };
     update((d) => { d.entries.push(ne); return d; });
     setEntry({ tipo: 'Lanche', humor: '😊 Feliz', comeu: 'Tudo', dormiu: '—' });
@@ -165,7 +305,7 @@ export default function App() {
 
   // v1.2 — a tela ocupa exatamente a altura do celular (h-dvh) e o conteúdo
   // nunca rola: o que sobra vai para outra tela ou para a próxima página.
-  const wrap = (title: string, children: React.ReactNode, backTo?: boolean) => (
+  const wrap = (title: string, children: React.ReactNode) => (
     <div className="h-dvh flex flex-col overflow-hidden" style={{ background: '#F1F5F9' }}>
       <TopBar title={title} onBack={back} onExit={user ? exit : undefined} showExit={!!user} />
       <div className="flex-1 min-h-0 overflow-hidden w-full px-4 pb-3 pt-3 space-y-2.5">{children}</div>
@@ -173,6 +313,17 @@ export default function App() {
       <p className="text-center text-[11px] text-slate-400 pb-3 shrink-0">CECRI KIDS • Divinópolis - MG • Educação com excelência e carinho</p>
     </div>
   );
+
+  // ---------- ANTES DE TUDO: banco ligado? sessão carregada? ----------
+  if (!supabase) {
+    return wrap('Falta configurar', <>
+      <Card><p className="font-black" style={{ color: VERMELHO }}>App ainda não ligado ao banco</p>
+        <p className="text-sm text-slate-600 mt-2">Faltam as variáveis <b>VITE_SUPABASE_URL</b> e <b>VITE_SUPABASE_ANON_KEY</b> no Cloudflare (em Build → Variables and secrets). Depois de salvar, faça um novo deploy.</p></Card>
+    </>);
+  }
+  if (!pronto) {
+    return <div className="h-dvh flex items-center justify-center" style={{ background: '#F1F5F9' }}><p className="font-black animate-pulse" style={{ color: AZUL }}>Carregando...</p></div>;
+  }
 
   // ---------- TELA INICIAL ----------
   if (cur.s === 'home') {
@@ -190,8 +341,6 @@ export default function App() {
         <div className="bg-white rounded-t-[2rem] px-6 pt-6 pb-8 space-y-3 shadow-2xl">
           <Btn onClick={() => go('login')}>👉 Entre</Btn>
           <Btn onClick={() => go('reg-role')} color="vermelho">✏️ Cadastre</Btn>
-          {!db.seeded && <Btn onClick={seed} color="verde">⭐ Preencher exemplo</Btn>}
-          {db.seeded && <button onClick={seed} className="w-full text-sm font-bold text-slate-500 underline">Recarregar dados de exemplo</button>}
               <p className="text-center text-xs text-slate-400">CECRI KIDS • Divinópolis - MG</p>
         </div>
         {toast && <div className="fixed bottom-4 left-1/2 -translate-x-1/2 bg-slate-900 text-white text-sm font-bold px-4 py-3 rounded-2xl shadow-lg max-w-[90%] text-center z-50">{toast}</div>}
@@ -205,82 +354,65 @@ export default function App() {
       <Card>
         <div className="flex justify-center mb-3"><Logo size="sm" /></div>
         <div className="space-y-3">
-          <div>
-            <span className="text-sm font-bold" style={{ color: AZUL }}>Entrar como</span>
-            <div className="grid grid-cols-3 gap-2 mt-1">
-              {(['diretor', 'professora', 'responsavel'] as Role[]).map((r) => (
-                <button key={r} onClick={() => setLoginRole(r)} className={`py-2 rounded-xl font-bold text-xs ${loginRole === r ? 'text-white' : 'bg-slate-100 text-slate-600'}`} style={loginRole === r ? { background: AZUL } : {}}>{ROLE_LABEL[r]}</button>
-              ))}
-            </div>
-          </div>
-          <Field label="E-mail" value={loginEmail} onChange={setLoginEmail} placeholder="seu@email.com" />
+          <Field label="E-mail" value={loginEmail} onChange={setLoginEmail} type="email" placeholder="seu@email.com" />
           <Field label="Senha" value={loginPass} onChange={setLoginPass} type="password" placeholder="••••••" />
-          <Btn onClick={login}>Entrar</Btn>
+          <Btn onClick={login} disabled={ocupado}>{ocupado ? 'Entrando...' : 'Entrar'}</Btn>
+          <button onClick={esqueciSenha} className="w-full text-sm font-bold text-slate-500 underline">Esqueci minha senha</button>
         </div>
       </Card>
-      <Card>
-        <p className="font-black text-sm mb-2" style={{ color: AZUL }}>🔐 Entrada rápida</p>
-        <div className="grid grid-cols-2 gap-2">
-          <Btn onClick={() => entrarBio('Biometria')} color="branco">👆 Biometria</Btn>
-          <Btn onClick={() => entrarBio('Rosto')} color="branco">🙂 Rosto</Btn>
-        </div>
-        {bioMsg && <p className="text-center font-bold text-sm mt-3 animate-pulse" style={{ color: AZUL }}>{bioMsg}</p>}
-      </Card>
-      {!db.seeded && <Btn onClick={seed} color="verde">⭐ Preencher exemplo</Btn>}
-      {db.seeded && (
-        <Card>
-          <p className="font-black text-sm mb-2" style={{ color: AZUL }}>Logins de exemplo — senha 123456</p>
-          <div className="grid grid-cols-3 gap-2">
-            <button className="py-2 px-1 rounded-xl bg-slate-100 font-bold" onClick={() => { setLoginRole('diretor'); setLoginEmail('diretora@cecri.com.br'); setLoginPass('123456'); }}><span className="block text-xs">Diretora</span><span className="block text-[10px] font-normal text-slate-500 break-all">diretora@cecri.com.br</span></button>
-            <button className="py-2 px-1 rounded-xl bg-slate-100 font-bold" onClick={() => { setLoginRole('professora'); setLoginEmail('ana@cecri.com.br'); setLoginPass('123456'); }}><span className="block text-xs">Professora</span><span className="block text-[10px] font-normal text-slate-500 break-all">ana@cecri.com.br</span></button>
-            <button className="py-2 px-1 rounded-xl bg-slate-100 font-bold" onClick={() => { setLoginRole('responsavel'); setLoginEmail('pai.miguel@exemplo.com'); setLoginPass('123456'); }}><span className="block text-xs">Pai</span><span className="block text-[10px] font-normal text-slate-500 break-all">pai.miguel@exemplo.com</span></button>
-          </div>
-        </Card>
-      )}
+      <Btn onClick={() => go('reg-role')} color="vermelho">✏️ Ainda não tenho cadastro</Btn>
       <Btn onClick={back} color="cinza">← Voltar</Btn>
-    </>, true);
+    </>);
+  }
+
+  // ---------- NOVA SENHA (link do e-mail "Esqueci minha senha") ----------
+  if (cur.s === 'recover') {
+    return wrap('Nova senha', <>
+      <Card><div className="space-y-3">
+        <p className="text-sm text-slate-600">Escolha a sua nova senha (mínimo 6 caracteres).</p>
+        <Field label="Nova senha" value={novaSenha} onChange={setNovaSenha} type="password" placeholder="Crie uma senha" />
+        <Btn onClick={salvarNovaSenha} color="verde" disabled={ocupado}>{ocupado ? 'Salvando...' : '💾 Salvar nova senha'}</Btn>
+      </div></Card>
+    </>);
   }
 
   // ---------- CADASTRE: ESCOLHER PERFIL ----------
   if (cur.s === 'reg-role') {
-    const firstDir = !db.users.some((x) => x.role === 'diretor');
     return wrap('Cadastre', <>
       <p className="text-center font-bold text-slate-600">Quem você é na escola?</p>
-      <MenuItem icon="👩‍💼" title="Diretor" sub={firstDir ? 'Primeiro diretor: cadastra sem código e vira administrador' : 'Precisa do código do diretor'} onClick={() => { setRegRole('diretor'); setRegStep(1); go('reg-form'); }} color={VERMELHO} />
-      <MenuItem icon="👩‍🏫" title="Professor" sub="Precisa do código CECRI-PROF do diretor" onClick={() => { setRegRole('professora'); setRegStep(1); go('reg-form'); }} />
-      <MenuItem icon="👨‍👩‍👧" title="Responsável (pai / mãe)" sub="Precisa do código CECRI-RESP do diretor" onClick={() => { setRegRole('responsavel'); setRegStep(1); go('reg-form'); }} />
+      <MenuItem icon="👩‍💼" title="Diretor" sub="Precisa de um código de diretor" onClick={() => { setRegRole('diretor'); setRegStep(1); go('reg-form'); }} color={VERMELHO} />
+      <MenuItem icon="👩‍🏫" title="Professor" sub="Precisa do código CECRI-PROF da diretora" onClick={() => { setRegRole('professora'); setRegStep(1); go('reg-form'); }} />
+      <MenuItem icon="👨‍👩‍👧" title="Responsável (pai / mãe)" sub="Precisa do código CECRI-RESP da diretora" onClick={() => { setRegRole('responsavel'); setRegStep(1); go('reg-form'); }} />
       <Btn onClick={back} color="cinza">← Voltar</Btn>
-    </>, true);
+    </>);
   }
 
   // ---------- CADASTRE: FORMULÁRIO (2 passos — 1 assunto por tela, sem rolar) ----------
   if (cur.s === 'reg-form') {
-    const firstDir = regRole === 'diretor' && !db.users.some((x) => x.role === 'diretor');
     if (regStep === 1) {
       return wrap(`Cadastrar — ${ROLE_LABEL[regRole]} (1 de 2)`, <>
         <Card><div className="space-y-3">
           <Field label="Nome completo" value={reg.name} onChange={(v) => setReg({ ...reg, name: v })} placeholder="Seu nome" />
-          <Field label="E-mail" value={reg.email} onChange={(v) => setReg({ ...reg, email: v })} placeholder="seu@email.com" />
+          <Field label="E-mail" value={reg.email} onChange={(v) => setReg({ ...reg, email: v })} type="email" placeholder="seu@email.com" />
           <Field label="Telefone / WhatsApp" value={reg.phone} onChange={(v) => setReg({ ...reg, phone: v })} placeholder="(37) 99999-9999" />
-          <Field label="Senha" value={reg.password} onChange={(v) => setReg({ ...reg, password: v })} type="password" placeholder="Crie uma senha" />
-          <Btn onClick={() => { if (!reg.name || !reg.email || !reg.password) { show('Preencha nome, e-mail e senha.'); return; } setRegStep(2); }}>Continuar →</Btn>
+          <Field label="Senha (mínimo 6 caracteres)" value={reg.password} onChange={(v) => setReg({ ...reg, password: v })} type="password" placeholder="Crie uma senha" />
+          <Btn onClick={() => { if (!reg.name || !reg.email || !reg.password) { show('Preencha nome, e-mail e senha.'); return; } if (reg.password.length < 6) { show('A senha precisa ter pelo menos 6 caracteres.'); return; } setRegStep(2); }}>Continuar →</Btn>
         </div></Card>
         <Btn onClick={back} color="cinza">← Voltar</Btn>
-      </>, true);
+      </>);
     }
     return wrap(`Cadastrar — ${ROLE_LABEL[regRole]} (2 de 2)`, <>
       <Card><div className="space-y-3">
-        {!firstDir && <Field label="Código do diretor" value={reg.code} onChange={(v) => setReg({ ...reg, code: v })} placeholder="CECRI-XXXX-0000" />}
-        {firstDir && <p className="text-sm font-bold text-green-700 bg-green-50 rounded-xl p-3">✅ Você é o primeiro diretor — não precisa de código. Você será o administrador da escola.</p>}
+        <Field label="Código da diretora" value={reg.code} onChange={(v) => setReg({ ...reg, code: v })} placeholder="CECRI-XXXX-XXXXXXXX" />
         {regRole === 'responsavel' && <>
           <Field label="Nome do seu filho(a)" value={reg.childName} onChange={(v) => setReg({ ...reg, childName: v })} placeholder="Nome da criança" />
           <Field label="Idade do seu filho(a)" value={reg.childAge} onChange={(v) => setReg({ ...reg, childAge: v })} type="number" placeholder="Ex.: 3" />
         </>}
-        <Btn onClick={register} color="verde">✅ Concluir cadastro</Btn>
+        <Btn onClick={register} color="verde" disabled={ocupado}>{ocupado ? 'Cadastrando...' : '✅ Concluir cadastro'}</Btn>
       </div></Card>
-      <p className="text-center text-sm text-slate-500">Depois do cadastro, toque em <b>Entre</b> na tela inicial.</p>
+      <p className="text-center text-sm text-slate-500">O código vale uma vez só. O seu perfil (diretor, professor ou responsável) vem do código.</p>
       <Btn onClick={() => setRegStep(1)} color="cinza">← Voltar</Btn>
-    </>, true);
+    </>);
   }
 
   // ---------- PAINEL DO DIRETOR (compacto — cabe na tela, sem rolar) ----------
@@ -310,7 +442,8 @@ export default function App() {
   if (cur.s === 'dir-mais' && user) {
     return wrap('Mais opções', <>
       <MenuItem icon="🕘" title="Histórico" sub="Tudo que foi registrado no dia" onClick={() => go('historico')} />
-      <Btn onClick={limpar} color="cinza">🗑️ Apagar dados de exemplo</Btn>
+      <MenuItem icon="🌱" title="Registrar marco (BNCC)" sub="O que a criança aprendeu" onClick={() => { setMarcoForm({}); go('marco-form'); }} />
+      <MenuItem icon="🔒" title="Retirada segura" sub="Registrar quem buscou a criança" onClick={() => go('retirada')} />
       <Btn onClick={back} color="cinza">← Voltar</Btn>
     </>);
   }
@@ -333,14 +466,14 @@ export default function App() {
       {db.students.length === 0 && <p className="text-center text-slate-500 font-bold">Nenhum aluno ainda. Toque em + Novo aluno.</p>}
       <Pager total={pg.total} p={pg.p} />
       <Btn onClick={back} color="cinza">← Voltar</Btn>
-    </>, true);
+    </>);
   }
 
   if (cur.s === 'dir-profs' && user) {
     const profs = db.users.filter((u) => u.role === 'professora');
     const pg = paginar(profs, 4);
     return wrap('Professoras', <>
-      <Btn onClick={() => { setUserForm({ role: 'professora', password: '123456' }); go('user-form'); }} color="verde">＋ Nova professora</Btn>
+      <Btn onClick={() => novoConvite('professora')} color="verde">＋ Nova professora</Btn>
       {pg.items.map((p) => (
         <Card key={p.id}><div className="flex items-center gap-3">
           <span className="text-4xl">👩‍🏫</span>
@@ -353,14 +486,14 @@ export default function App() {
       ))}
       <Pager total={pg.total} p={pg.p} />
       <Btn onClick={back} color="cinza">← Voltar</Btn>
-    </>, true);
+    </>);
   }
 
   if (cur.s === 'dir-resps' && user) {
     const resps = db.users.filter((u) => u.role === 'responsavel');
     const pg = paginar(resps, 4);
     return wrap('Responsáveis', <>
-      <Btn onClick={() => { setUserForm({ role: 'responsavel', password: '123456' }); go('user-form'); }} color="verde">＋ Novo responsável</Btn>
+      <Btn onClick={() => novoConvite('responsavel')} color="verde">＋ Novo responsável</Btn>
       {pg.items.map((p) => (
         <Card key={p.id}><div className="flex items-center gap-3">
           <span className="text-4xl">👨‍👩‍👧</span>
@@ -373,7 +506,7 @@ export default function App() {
       ))}
       <Pager total={pg.total} p={pg.p} />
       <Btn onClick={back} color="cinza">← Voltar</Btn>
-    </>, true);
+    </>);
   }
 
   if (cur.s === 'dir-turmas' && user) {
@@ -392,7 +525,7 @@ export default function App() {
       ))}
       <Pager total={pg.total} p={pg.p} />
       <Btn onClick={back} color="cinza">← Voltar</Btn>
-    </>, true);
+    </>);
   }
 
   if (cur.s === 'dir-codigos' && user) {
@@ -415,7 +548,7 @@ export default function App() {
       ))}
       <Pager total={pg.total} p={pg.p} />
       <Btn onClick={back} color="cinza">← Voltar</Btn>
-    </>, true);
+    </>);
   }
 
   if (cur.s === 'dir-avisos' && user) {
@@ -423,11 +556,11 @@ export default function App() {
     return wrap('Avisos', <>
       <Btn onClick={() => { setAvisoForm({ para: 'todos' }); go('aviso-form'); }} color="verde">＋ Novo aviso</Btn>
       {pg.items.map((a) => (
-        <Card key={a.id}><p className="font-black">{a.titulo}</p><p className="text-sm text-slate-600 mt-1">{a.texto}</p><p className="text-xs text-slate-400 mt-2">{a.data} • Para: {a.para === 'todos' ? 'Todos' : turmaName(a.para) || 'Aluno'}</p></Card>
+        <Card key={a.id}><p className="font-black">{a.titulo}</p><p className="text-sm text-slate-600 mt-1">{a.texto}</p><p className="text-xs text-slate-400 mt-2">{a.data} • Para: {a.para === 'todos' ? 'Todos' : db.turmas.find((x) => x.id === a.para)?.name || 'Um aluno'}</p></Card>
       ))}
       <Pager total={pg.total} p={pg.p} />
       <Btn onClick={back} color="cinza">← Voltar</Btn>
-    </>, true);
+    </>);
   }
 
   // ---------- FORMULÁRIOS DO DIRETOR (cada um é uma tela nova) ----------
@@ -436,7 +569,7 @@ export default function App() {
       if (!alunoForm.name) { show('Digite o nome do aluno.'); return; }
       update((d) => {
         if (alunoForm.id) { const i = d.students.findIndex((x) => x.id === alunoForm.id); if (i >= 0) d.students[i] = { ...d.students[i], ...alunoForm } as Student; }
-        else d.students.push({ id: uid(), name: alunoForm.name || '', age: alunoForm.age || 3, turmaId: alunoForm.turmaId || d.turmas[0]?.id || 't3', responsavelId: alunoForm.responsavelId || '', avatar: alunoForm.avatar || '🧒', cor: alunoForm.cor || '#0B3D91', alergias: alunoForm.alergias || '', autorizados: alunoForm.autorizados || [] });
+        else d.students.push({ id: uid(), name: alunoForm.name || '', age: alunoForm.age || 3, turmaId: alunoForm.turmaId || d.turmas[0]?.id || '', responsavelId: alunoForm.responsavelId || '', avatar: alunoForm.avatar || '🧒', cor: alunoForm.cor || '#0B3D91', alergias: alunoForm.alergias || '', autorizados: alunoForm.autorizados || [] });
         return d;
       });
       show('Aluno salvo!'); back();
@@ -459,24 +592,25 @@ export default function App() {
         <Btn onClick={save} color="verde">💾 Salvar aluno</Btn>
       </div></Card>
       <Btn onClick={back} color="cinza">← Voltar</Btn>
-    </>, true);
+    </>);
   }
 
   if (cur.s === 'user-form' && user) {
     const role = userForm.role || 'professora';
     const save = () => {
-      if (!userForm.name || !userForm.email) { show('Preencha nome e e-mail.'); return; }
+      if (!userForm.name) { show('Preencha o nome.'); return; }
       update((d) => {
-        if (userForm.id) { const i = d.users.findIndex((x) => x.id === userForm.id); if (i >= 0) d.users[i] = { ...d.users[i], ...userForm } as User; }
-        else d.users.push({ id: uid(), name: userForm.name || '', email: userForm.email || '', password: userForm.password || '123456', role, turmaId: userForm.turmaId, childId: userForm.childId, phone: userForm.phone || '' });
+        const i = d.users.findIndex((x) => x.id === userForm.id);
+        // o e-mail e o perfil (papel) não mudam por aqui
+        if (i >= 0) d.users[i] = { ...d.users[i], name: userForm.name || '', phone: userForm.phone || '', turmaId: userForm.turmaId || undefined, childId: userForm.childId || undefined };
         return d;
       });
       show('Cadastro salvo!'); back();
     };
-    return wrap(userForm.id ? `Editar ${ROLE_LABEL[role]}` : `Nova ${ROLE_LABEL[role]}`, <>
+    return wrap(`Editar ${ROLE_LABEL[role]}`, <>
       <Card><div className="space-y-3">
         <Field label="Nome completo" value={userForm.name || ''} onChange={(v) => setUserForm({ ...userForm, name: v })} />
-        <Field label="E-mail" value={userForm.email || ''} onChange={(v) => setUserForm({ ...userForm, email: v })} />
+        <p className="text-sm text-slate-600">E-mail de entrada: <b>{userForm.email}</b></p>
         <Field label="Telefone" value={userForm.phone || ''} onChange={(v) => setUserForm({ ...userForm, phone: v })} />
         {role === 'professora' && <div><span className="text-sm font-bold" style={{ color: AZUL }}>Turma dela</span>
           <select value={userForm.turmaId || ''} onChange={(e) => setUserForm({ ...userForm, turmaId: e.target.value })} className="mt-1 w-full px-4 py-3 rounded-2xl border-2 border-slate-200 bg-white">
@@ -488,11 +622,11 @@ export default function App() {
             <option value="">Escolha o filho</option>
             {db.students.map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}
           </select></div>}
-        <p className="text-xs text-slate-500">Senha inicial: 123456 (a pessoa troca depois, se quiser).</p>
+        <p className="text-xs text-slate-500">A senha é da própria pessoa. Se ela esquecer, usa “Esqueci minha senha” na tela de entrar.</p>
         <Btn onClick={save} color="verde">💾 Salvar</Btn>
       </div></Card>
       <Btn onClick={back} color="cinza">← Voltar</Btn>
-    </>, true);
+    </>);
   }
 
   if (cur.s === 'turma-form' && user) {
@@ -517,7 +651,7 @@ export default function App() {
         <Btn onClick={save} color="verde">💾 Salvar turma</Btn>
       </div></Card>
       <Btn onClick={back} color="cinza">← Voltar</Btn>
-    </>, true);
+    </>);
   }
 
   if (cur.s === 'aviso-form' && user) {
@@ -534,7 +668,7 @@ export default function App() {
         <Btn onClick={save} color="verde">📢 Enviar aviso</Btn>
       </div></Card>
       <Btn onClick={back} color="cinza">← Voltar</Btn>
-    </>, true);
+    </>);
   }
 
   // ---------- PAINEL DA PROFESSORA ----------
@@ -548,6 +682,7 @@ export default function App() {
       <MenuItem icon="🧒" title="Minha turma" sub={`${myTurmaStudents.length} alunos — só a sua turma`} onClick={() => go('prof-turma')} />
       <MenuItem icon="🔒" title="Retirada segura" sub="Registrar quem buscou a criança" onClick={() => go('retirada')} />
       <MenuItem icon="📢" title="Avisos da escola" sub="Ver os avisos da diretora" onClick={() => go('avisos-ver')} />
+      <MenuItem icon="🌱" title="Registrar marco (BNCC)" sub="O que a criança aprendeu" onClick={() => { setMarcoForm({}); go('marco-form'); }} />
       <MenuItem icon="🕘" title="Histórico" sub="Tudo que foi registrado" onClick={() => go('historico')} />
       <Btn onClick={back} color="cinza">← Voltar</Btn>
     </>);
@@ -566,7 +701,7 @@ export default function App() {
       {myTurmaStudents.length === 0 && <p className="text-center text-slate-500 font-bold">Nenhum aluno na sua turma ainda.</p>}
       <Pager total={pg.total} p={pg.p} />
       <Btn onClick={back} color="cinza">← Voltar</Btn>
-    </>, true);
+    </>);
   }
 
   // ---------- REGISTRAR O DIA POR VOZ (v1.2) — TELA 1: FALAR ----------
@@ -601,7 +736,7 @@ export default function App() {
       </div></Card>
       <p className="text-center text-xs text-slate-500">A professora só fala — não precisa digitar nada.</p>
       <Btn onClick={back} color="cinza">← Voltar</Btn>
-    </>, true);
+    </>);
   }
 
   // ---------- REGISTRAR O DIA POR VOZ (v1.2) — TELA 2: CONFERIR E SALVAR ----------
@@ -634,7 +769,7 @@ export default function App() {
         <Btn onClick={saveEntry} color="verde">✅ SALVAR e avisar os pais</Btn>
       </div></Card>
       <Btn onClick={back} color="cinza">← Voltar para corrigir a fala</Btn>
-    </>, true);
+    </>);
   }
 
   // ---------- RETIRADA SEGURA (professora e diretora) ----------
@@ -657,8 +792,7 @@ export default function App() {
           </div></div>}
         <Btn onClick={() => {
           if (!ret.studentId || !ret.por) { show('Escolha a criança e quem buscou.'); return; }
-          const now = new Date();
-          const hora = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
+          const hora = agora();
           update((d) => { d.retiradas.unshift({ id: uid(), studentId: ret.studentId, por: ret.por, hora, data: HOJE }); const st = d.students.find((x) => x.id === ret.studentId); d.avisos.unshift({ id: uid(), titulo: `✅ ${st?.name} foi retirado(a)`, texto: `${ret.por} buscou às ${hora}.`, data: HOJE, para: ret.studentId }); return d; });
           show('Retirada registrada! O responsável foi avisado.');
           setRet({ studentId: '', por: '' }); back();
@@ -670,7 +804,7 @@ export default function App() {
       ))}
       <Pager total={pg.total} p={pg.p} />
       <Btn onClick={back} color="cinza">← Voltar</Btn>
-    </>, true);
+    </>);
   }
 
   // ---------- PAINEL DO RESPONSÁVEL ----------
@@ -708,7 +842,7 @@ export default function App() {
       ))}
       <Pager total={pg.total} p={pg.p} />
       <Btn onClick={back} color="cinza">← Voltar</Btn>
-    </>, true);
+    </>);
   }
 
   if (cur.s === 'pai-dev' && user) {
@@ -725,7 +859,7 @@ export default function App() {
       <Pager total={pg.total} p={pg.p} />
       {(user.role === 'professora' || user.role === 'diretor') && <Btn onClick={() => { setMarcoForm({ studentId: c?.id }); go('marco-form'); }} color="verde">＋ Registrar marco</Btn>}
       <Btn onClick={back} color="cinza">← Voltar</Btn>
-    </>, true);
+    </>);
   }
 
   if (cur.s === 'marco-form' && user) {
@@ -747,7 +881,7 @@ export default function App() {
         }} color="verde">💾 Salvar marco</Btn>
       </div></Card>
       <Btn onClick={back} color="cinza">← Voltar</Btn>
-    </>, true);
+    </>);
   }
 
   if (cur.s === 'pai-retirada' && user) {
@@ -767,12 +901,12 @@ export default function App() {
       {list.length === 0 && <p className="text-center text-slate-500 font-bold">Nenhuma retirada registrada ainda.</p>}
       <Pager total={pg.total} p={pg.p} />
       <Btn onClick={back} color="cinza">← Voltar</Btn>
-    </>, true);
+    </>);
   }
 
   // ---------- AVISOS (ver) ----------
   if (cur.s === 'avisos-ver' && user) {
-    const list = db.avisos.filter((a) => a.para === 'todos' || (user.role === 'professora' && a.para === user.turmaId) || (user.role === 'responsavel' && a.para === user.childId));
+    const list = db.avisos.filter((a) => a.para === 'todos' || (user.role === 'professora' && a.para === user.turmaId) || (user.role === 'responsavel' && db.students.some((s) => s.id === a.para)));
     const pg = paginar(list, 4);
     return wrap('Avisos da escola', <>
       {pg.items.map((a) => (
@@ -781,7 +915,7 @@ export default function App() {
       {list.length === 0 && <p className="text-center text-slate-500 font-bold">Nenhum aviso por enquanto.</p>}
       <Pager total={pg.total} p={pg.p} />
       <Btn onClick={back} color="cinza">← Voltar</Btn>
-    </>, true);
+    </>);
   }
 
   // ---------- HISTÓRICO ----------
@@ -795,11 +929,11 @@ export default function App() {
       {list.length === 0 && <p className="text-center text-slate-500 font-bold">Nada registrado ainda.</p>}
       <Pager total={pg.total} p={pg.p} />
       <Btn onClick={back} color="cinza">← Voltar</Btn>
-    </>, true);
+    </>);
   }
 
   return wrap('Meu Dia na Cecri', <>
     <Card><p className="text-center font-bold">Tela não encontrada. Toque em Voltar.</p></Card>
     <Btn onClick={back} color="cinza">← Voltar</Btn>
-  </>, true);
+  </>);
 }
